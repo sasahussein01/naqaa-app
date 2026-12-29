@@ -19,8 +19,7 @@ adb exec-out screencap -p > screenshots/01-home.png
 
 # زر العيّنة التجريبية (إحداثيات Pixel 6 ‏1080x2400)
 adb shell input tap 540 1220
-sleep 20
-dismiss_dialog
+sleep 6
 adb exec-out screencap -p > screenshots/02-processing.png
 
 for i in $(seq 1 72); do
@@ -40,10 +39,19 @@ for i in $(seq 1 72); do
   dismiss_dialog
 done
 sleep 3
+dismiss_dialog
 adb exec-out screencap -p > screenshots/03-studio.png
-adb shell input swipe 540 1800 540 700 400
+# صوت فقط ثم تشغيل
+adb shell input tap 585 1485
+sleep 1
+adb shell input tap 540 1860
+sleep 3
+dismiss_dialog
+adb exec-out screencap -p > screenshots/04-vocals-playing.png
+adb shell input swipe 540 1900 540 800 400
 sleep 2
-adb exec-out screencap -p > screenshots/04-studio-scroll.png
+dismiss_dialog
+adb exec-out screencap -p > screenshots/05-studio-scroll.png
 adb shell dumpsys activity activities | grep -A2 -i naqaa > screenshots/activity.txt || true
 adb logcat -d > screenshots/logcat.txt 2>/dev/null || true
 grep -aiE "NAQAA|fatal|AndroidRuntime" screenshots/logcat.txt | head -50 > screenshots/logcat-filtered.txt || true
