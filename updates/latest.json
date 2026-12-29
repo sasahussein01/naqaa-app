@@ -10,8 +10,8 @@
   ],
   "apk": {
     "url": "https://github.com/sasahussein01/naqaa-app/releases/download/v2.0.0/naqaa-2.0.0-arm64.apk",
-    "size": 72019271,
-    "sha256": "36dcd48697e8f9e204dbb4ba2f8540ce8e505c714eceb19517b90d8ef8e8fc08"
+    "size": 72019311,
+    "sha256": "55cac70525174b877eca63395739e5f157d5b23403f580ae501cbd3e4db5562c"
   },
   "packs": [
     {
