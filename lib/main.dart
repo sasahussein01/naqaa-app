@@ -240,6 +240,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _busy = false;
       });
       await _saveJobs();
+      debugPrint('NAQAA_STUDIO_READY model=${job.modelUsed}');
       if (!mounted) return;
       await Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => StudioScreen(job: job)),
@@ -248,6 +249,7 @@ class _HomeScreenState extends State<HomeScreen> {
     } on PlatformException catch (e) {
       if (!mounted) return;
       setState(() => _busy = false);
+      debugPrint('NAQAA_SEPARATE_ERROR ${e.code} ${e.message}');
       if (e.code != 'cancelled') _toast('حصلت مشكلة: ${e.message ?? e.code}');
     } catch (e) {
       if (!mounted) return;
