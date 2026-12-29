@@ -1,0 +1,6 @@
+.dart_tool/
+build/
+*.iml
+assets/models/*.onnx
+android/local.properties
+android/.gradle/

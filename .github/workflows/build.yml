@@ -1,0 +1,67 @@
+name: build-naqaa
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+          cache: true
+      - name: Download separation models
+        run: |
+          mkdir -p assets/models
+          curl -L --retry 3 -o assets/models/UVR-MDX-NET-Voc_FT.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR-MDX-NET-Voc_FT.onnx
+          curl -L --retry 3 -o assets/models/UVR_MDXNET_1_9703.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR_MDXNET_1_9703.onnx
+          ls -la assets/models
+      - run: flutter pub get
+      - run: flutter analyze lib/main.dart
+      - run: flutter build apk --release --target-platform android-arm64,android-x64
+      - name: Verify APK
+        run: |
+          ls -la build/app/outputs/flutter-apk/
+          sha256sum build/app/outputs/flutter-apk/app-release.apk
+          $ANDROID_HOME/build-tools/36.0.0/apksigner verify --print-certs build/app/outputs/flutter-apk/app-release.apk || $ANDROID_HOME/build-tools/*/apksigner verify --print-certs build/app/outputs/flutter-apk/app-release.apk
+          unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -E 'onnx|libonnxruntime|sample_mix' | head
+      - uses: actions/upload-artifact@v4
+        with:
+          name: naqaa-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+  emulator-test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: naqaa-apk
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run on emulator and screenshot
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          profile: pixel_6
+          script: bash ci/test_emulator.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: naqaa-screenshots
+          path: screenshots/
