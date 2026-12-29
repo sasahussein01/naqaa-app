@@ -60,11 +60,15 @@ class NaqaaPlugin :
         Thread(r, "naqaa-engine").apply { isDaemon = true }
     }
 
-    @Volatile private var progressSink: EventChannel.EventSink? = null
+    // أكثر من مستمع (الرئيسية + الاستوديو) يستقبل التقدم في الوقت نفسه
+    private val progressSinks =
+        java.util.Collections.synchronizedSet(mutableSetOf<EventChannel.EventSink>())
     @Volatile private var playerSink: EventChannel.EventSink? = null
 
     private var separator: Separator? = null
     private val separateRunning = AtomicBoolean(false)
+    private val videoExportRunning = AtomicBoolean(false)
+    private val videoExportCancelled = AtomicBoolean(false)
     private val player = PlayerEngine()
     private val recorder = KaraokeRecorder()
     @Volatile private var pendingPickResult: MethodChannel.Result? = null
@@ -92,6 +96,23 @@ class NaqaaPlugin :
         const val PLAYER_CHANNEL = "com.naqaa.app/playerState"
         private const val REQUEST_PICK_AUDIO = 0x4E51
         private const val REQUEST_RECORD_PERMISSION = 0x4E52
+
+        /** ملف فُتح/شُورك إلى نقاء من تطبيق آخر، بانتظار سحب Dart له. */
+        @Volatile var pendingSharedUri: Uri? = null
+
+        /** يُستدعى من MainActivity عند الفتح وعند كل Intent جديد. */
+        @JvmStatic
+        fun handleIntent(intent: Intent?) {
+            if (intent == null) return
+            val uri = when (intent.action) {
+                Intent.ACTION_VIEW -> intent.data
+                Intent.ACTION_SEND ->
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                else -> null
+            }
+            if (uri != null) pendingSharedUri = uri
+        }
 
         /** تسجيل القنوات في FlutterActivity عبر flutterEngine. */
         @JvmStatic
@@ -139,9 +160,11 @@ class NaqaaPlugin :
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         methodChannel?.setMethodCallHandler(null)
         progressChannel?.setStreamHandler(null)
+        progressSinks.clear()
         playerChannel?.setStreamHandler(null)
         methodChannel = null; progressChannel = null; playerChannel = null
         separator?.cancel()
+        videoExportCancelled.set(true)
         player.release()
     }
 
@@ -166,23 +189,29 @@ class NaqaaPlugin :
     // ---------------- EventChannel التقدم ----------------
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-        progressSink = events
+        if (events != null) progressSinks.add(events)
     }
 
     override fun onCancel(arguments: Any?) {
-        progressSink = null
+        // EventChannel لا يمرر الـsink عند الإلغاء؛ نمسح الكل عند انفصال المحرك
     }
 
-    private fun sendProgress(progress: SeparationProgress) {
-        val sink = progressSink ?: return
+    private fun sendProgress(progress: SeparationProgress) =
+        sendProgress(progress.stage, progress.fraction, progress.etaSeconds)
+
+    private fun sendProgress(stage: String, fraction: Double, etaSeconds: Double? = null) {
+        if (progressSinks.isEmpty()) return
+        val event = mapOf(
+            "stage" to stage,
+            "fraction" to fraction,
+            "etaSeconds" to etaSeconds
+        )
         mainHandler.post {
-            sink.success(
-                mapOf(
-                    "stage" to progress.stage,
-                    "fraction" to progress.fraction,
-                    "etaSeconds" to progress.etaSeconds
-                )
-            )
+            synchronized(progressSinks) {
+                progressSinks.forEach { sink ->
+                    try { sink.success(event) } catch (_: Exception) {}
+                }
+            }
         }
     }
 
@@ -220,7 +249,32 @@ class NaqaaPlugin :
                 "exportMix" -> exportMix(call, result)
                 "shareFile" -> shareFile(call, result)
                 "saveToDownloads" -> saveToDownloads(call, result)
-                "pickAudio" -> pickAudio(result)
+                "pickAudio" -> pickMedia("audio", result)
+                "pickMedia" -> pickMedia(call.argument<String>("kind") ?: "any", result)
+                "takeSharedMedia" -> {
+                    val uri = pendingSharedUri
+                    pendingSharedUri = null
+                    if (uri == null) {
+                        result.success(null)
+                    } else {
+                        executor.execute {
+                            try {
+                                postSuccess(result, copyPickedMedia(uri))
+                            } catch (e: Exception) {
+                                postError(result, "SHARED_FAILED",
+                                    e.message ?: e.javaClass.simpleName)
+                            }
+                        }
+                    }
+                }
+                "hashFile" -> hashFile(call, result)
+                "probeMedia" -> probeMedia(call, result)
+                "extractThumbnail" -> extractThumbnail(call, result)
+                "exportVideo" -> exportVideo(call, result)
+                "cancelVideoExport" -> {
+                    videoExportCancelled.set(true)
+                    result.success(videoExportRunning.get())
+                }
                 else -> result.notImplemented()
             }
         } catch (e: IllegalArgumentException) {
@@ -242,7 +296,11 @@ class NaqaaPlugin :
             inputPath = call.requiredString("inputPath"),
             outDir = call.requiredString("outDir"),
             modelVocFtPath = call.requiredString("modelVocFt"),
-            modelFastPath = call.requiredString("modelFast")
+            modelFastPath = call.requiredString("modelFast"),
+            // اختياري: غيابه = الطبقة المتوسطة (Voc_FT وحده)
+            modelInstHq4Path = call.argument<String>("modelInstHq4"),
+            trimStartMs = call.optionalLong("trimStartMs", 0L),
+            trimEndMs = call.optionalLong("trimEndMs", -1L)
         )
         if (!separateRunning.compareAndSet(false, true)) {
             result.error("ALREADY_RUNNING", "فصل جارٍ بالفعل", null)
@@ -270,6 +328,85 @@ class NaqaaPlugin :
                 postError(result, "SEPARATE_FAILED", e.message ?: e.javaClass.simpleName)
             } finally {
                 separateRunning.set(false)
+            }
+        }
+    }
+
+    /** بصمة SHA-256 لمحتوى الملف (مفتاح الكاش الدائم) مع تقدم. */
+    private fun hashFile(call: MethodCall, result: MethodChannel.Result) {
+        val path = call.requiredString("path")
+        executor.execute {
+            try {
+                val r = MediaTools.hashFile(path) { frac ->
+                    sendProgress("hash", frac)
+                }
+                postSuccess(result, r)
+            } catch (e: Exception) {
+                postError(result, "HASH_FAILED", e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+
+    private fun probeMedia(call: MethodCall, result: MethodChannel.Result) {
+        val path = call.requiredString("path")
+        executor.execute {
+            try {
+                postSuccess(result, MediaTools.probeMedia(path))
+            } catch (e: Exception) {
+                postError(result, "PROBE_FAILED", e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+
+    private fun extractThumbnail(call: MethodCall, result: MethodChannel.Result) {
+        val videoPath = call.requiredString("videoPath")
+        val outPath = call.requiredString("outPath")
+        val atMs = call.optionalLong("atMs", 1000L)
+        executor.execute {
+            try {
+                val path = MediaTools.extractThumbnail(videoPath, outPath, atMs)
+                postSuccess(result, mapOf("path" to path))
+            } catch (e: Exception) {
+                postError(result, "THUMBNAIL_FAILED", e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+
+    /** تصدير فيديو بنفس الصورة والصوت المختار، مع تقدم وإلغاء. */
+    private fun exportVideo(call: MethodCall, result: MethodChannel.Result) {
+        val sourceVideoPath = call.requiredString("sourceVideoPath")
+        val vocalsPath = call.requiredString("vocalsPath")
+        val musicPath = call.requiredString("musicPath")
+        val outPath = call.requiredString("outPath")
+        val vocalGain = call.optionalDouble("vocalGain", 0.0).toFloat()
+        val musicGain = call.optionalDouble("musicGain", 1.0).toFloat()
+        val trimStartMs = call.optionalLong("trimStartMs", 0L)
+        val trimEndMs = call.optionalLong("trimEndMs", -1L)
+        if (!videoExportRunning.compareAndSet(false, true)) {
+            result.error("ALREADY_RUNNING", "تصدير فيديو جارٍ بالفعل", null)
+            return
+        }
+        videoExportCancelled.set(false)
+        executor.execute {
+            try {
+                val cacheDir = appContext?.cacheDir
+                    ?: throw IllegalStateException("لا Context")
+                val r = VideoExport.export(
+                    sourceVideoPath, vocalsPath, musicPath,
+                    vocalGain, musicGain, outPath,
+                    trimStartMs, trimEndMs, cacheDir,
+                    isCancelled = { videoExportCancelled.get() }
+                ) { stage, frac -> sendProgress(stage, frac) }
+                postSuccess(result, r)
+            } catch (e: VideoExport.CancelledException) {
+                postError(result, "CANCELLED", "أُلغي تصدير الفيديو")
+            } catch (e: Exception) {
+                postError(
+                    result, "VIDEO_EXPORT_FAILED",
+                    e.message ?: e.javaClass.simpleName
+                )
+            } finally {
+                videoExportRunning.set(false)
             }
         }
     }
@@ -401,21 +538,33 @@ class NaqaaPlugin :
         require(file.isFile) { "الملف غير موجود: ${file.path}" }
         val mime = mimeFor(file.extension)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val isVideo = mime.startsWith("video/")
+            val collection = if (isVideo) {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            }
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, file.name)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(
-                    MediaStore.Downloads.RELATIVE_PATH,
-                    Environment.DIRECTORY_DOWNLOADS + "/Naqaa"
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    (if (isVideo) Environment.DIRECTORY_MOVIES
+                    else Environment.DIRECTORY_DOWNLOADS) + "/Naqaa"
                 )
             }
             val resolver = activity.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            val uri = resolver.insert(collection, values)
                 ?: throw IllegalStateException("تعذر إنشاء ملف في التنزيلات")
             resolver.openOutputStream(uri)?.use { output ->
                 file.inputStream().use { input -> input.copyTo(output) }
             } ?: throw IllegalStateException("تعذر الكتابة في التنزيلات")
-            result.success(mapOf("name" to file.name, "uri" to uri.toString()))
+            result.success(
+                mapOf(
+                    "name" to file.name, "uri" to uri.toString(),
+                    "folder" to if (isVideo) "الأفلام/Naqaa" else "التنزيلات/Naqaa"
+                )
+            )
         } else {
             @Suppress("DEPRECATION")
             val dir = File(
@@ -425,7 +574,12 @@ class NaqaaPlugin :
             dir.mkdirs()
             val dest = File(dir, file.name)
             file.copyTo(dest, overwrite = true)
-            result.success(mapOf("name" to dest.name, "uri" to dest.absolutePath))
+            result.success(
+                mapOf(
+                    "name" to dest.name, "uri" to dest.absolutePath,
+                    "folder" to "التنزيلات/Naqaa"
+                )
+            )
         }
     }
 
@@ -474,10 +628,17 @@ class NaqaaPlugin :
         "wav" -> "audio/wav"
         "ogg" -> "audio/ogg"
         "flac" -> "audio/flac"
-        else -> "audio/*"
+        "mp4", "m4v" -> "video/mp4"
+        "mov" -> "video/quicktime"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "3gp" -> "video/3gpp"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        else -> "application/octet-stream"
     }
 
-    private fun pickAudio(result: MethodChannel.Result) {
+    private fun pickMedia(kind: String, result: MethodChannel.Result) {
         val activity = activityRef?.get()
             ?: throw IllegalStateException("لا Activity متاحة لاختيار ملف")
         if (pendingPickResult != null) {
@@ -485,13 +646,17 @@ class NaqaaPlugin :
             return
         }
         pendingPickResult = result
+        val mimeTypes = when (kind) {
+            "video" -> arrayOf("video/*")
+            "audio" -> arrayOf("audio/*", "application/ogg", "application/x-flac")
+            else -> arrayOf(
+                "audio/*", "video/*", "application/ogg", "application/x-flac"
+            )
+        }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "audio/*"
-            putExtra(
-                Intent.EXTRA_MIME_TYPES,
-                arrayOf("audio/*", "application/ogg", "application/x-flac")
-            )
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
         }
         try {
             activity.startActivityForResult(intent, REQUEST_PICK_AUDIO)
@@ -512,7 +677,7 @@ class NaqaaPlugin :
         }
         executor.execute {
             try {
-                val copied = copyPickedAudio(uri)
+                val copied = copyPickedMedia(uri)
                 postSuccess(result, copied)
             } catch (e: Exception) {
                 postError(result, "PICK_FAILED", e.message ?: e.javaClass.simpleName)
@@ -521,8 +686,8 @@ class NaqaaPlugin :
         return true
     }
 
-    /** نسخ الملف المختار إلى كاش التطبيق وإرجاع path+name+sizeBytes. */
-    private fun copyPickedAudio(uri: Uri): Map<String, Any> {
+    /** نسخ الملف المختار إلى كاش التطبيق وإرجاع path+name+sizeBytes+mimeType. */
+    private fun copyPickedMedia(uri: Uri): Map<String, Any> {
         val context = appContext ?: throw IllegalStateException("لا Context")
         var displayName = "audio_${System.currentTimeMillis()}"
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
@@ -546,7 +711,8 @@ class NaqaaPlugin :
         return mapOf(
             "path" to dest.absolutePath,
             "name" to displayName,
-            "sizeBytes" to dest.length()
+            "sizeBytes" to dest.length(),
+            "mimeType" to (context.contentResolver.getType(uri) ?: "")
         )
     }
 

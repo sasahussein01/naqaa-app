@@ -4,3 +4,4 @@ build/
 assets/models/*.onnx
 android/local.properties
 android/.gradle/
+__pycache__/

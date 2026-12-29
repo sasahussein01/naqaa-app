@@ -4,6 +4,12 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// APK صغير لمعمارية واحدة: arm64-v8a افتراضيًا (هواتف أندرويد الحديثة،
+// ومنها SM-A725F). لبناء المحاكي x86_64 في CI مرّر
+// ORG_GRADLE_PROJECT_naqaaAbi=x86_64 في البيئة.
+val naqaaAbi: String = (project.findProperty("naqaaAbi") as String?) ?: "arm64-v8a"
+val allAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+
 android {
     namespace = "com.naqaa.naqaa"
     compileSdk = flutter.compileSdkVersion
@@ -26,10 +32,18 @@ android {
         // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
         // flag during build.
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += naqaaAbi
         }
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+    }
+
+    // مكتبات ONNX تأتي لكل المعماريات داخل AAR؛ نستبعد ما عدا المختارة
+    // حتى لا يتضخم الـAPK بمكتبات لن يعمل عليها الجهاز.
+    packaging {
+        jniLibs {
+            excludes += allAbis.filter { it != naqaaAbi }.map { "lib/$it/**" }
+        }
     }
 
     buildTypes {
@@ -37,6 +51,8 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

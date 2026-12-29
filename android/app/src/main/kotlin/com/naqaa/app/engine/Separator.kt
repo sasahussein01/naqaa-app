@@ -44,8 +44,17 @@ data class SeparationConfig(
     val outDir: String,
     val modelVocFtPath: String,
     val modelFastPath: String,
+    /**
+     * نموذج الموسيقى Inst_HQ_4 للطبقة الكاملة (دمج نشاط). اختياري:
+     * null أو ملف غائب/فاشل = الطبقة المتوسطة (Voc_FT وحده) دون كسر.
+     */
+    val modelInstHq4Path: String? = null,
     val peaksCount: Int = 240,
-    val choice: ModelChoice = ModelChoice.AUTO
+    val choice: ModelChoice = ModelChoice.AUTO,
+    /** قصّ اختياري قبل الفصل: بداية المقطع بالملي ثانية (0 = من الأول). */
+    val trimStartMs: Long = 0L,
+    /** نهاية المقطع بالملي ثانية، أو -1 حتى نهاية الملف. */
+    val trimEndMs: Long = -1L
 )
 
 data class SeparationResult(
@@ -54,7 +63,7 @@ data class SeparationResult(
     val durationMs: Long,
     val peaksVocals: List<Double>,
     val peaksMusic: List<Double>,
-    /** "voc_ft" أو "9703" */
+    /** "voc_ft+inst_hq4" (كاملة) أو "voc_ft" (متوسطة) أو "9703" (رجوع) */
     val modelUsed: String,
     val elapsedMs: Long,
     val sampleRate: Int = Separator.SAMPLE_RATE,
@@ -66,15 +75,24 @@ data class SeparationResult(
  *
  * خط المعالجة متدفق بالكامل بذاكرة محدودة:
  * فك ترميز → ملف PCM16 مؤقت (ستيريو 44100) → STFT/inference على chunks
- * ‏256 إطارًا بقفزة 192 → تجميع موزون → iSTFT للصوت → بوابة طيفية
- * ‏8192 على مسار الموسيقى → iSTFT للموسيقى → ملف float مؤقت لمسار
- * الموسيقى فقط → كتابة vocals.wav وmusic.wav ‏PCM16 مع تطبيع ذروة
- * مشترك إن تجاوزت 1.0. لا يُحتفظ بطيف أو موجة الأغنية كاملة في الذاكرة
- * (أغنية 10 دقائق: ملفات مؤقتة على القرص، وعشرات الميغابايت RAM عدا ORT).
+ * ‏256 إطارًا بقفزة 192 → تجميع موزون → iSTFT للمسار الأساسي إلى ملف
+ * float مؤقت → (دمج نشاط في الطبقة الكاملة) → بوابة طيفية 8192/1024
+ * على مسار الموسيقى → ملف float مؤقت للموسيقى → كتابة vocals.wav
+ * وmusic.wav ‏PCM16 مع تطبيع ذروة مشترك إن تجاوزت 1.0، والصوت دائمًا
+ * = الأصل − الموسيقى المبوّبة. لا يُحتفظ بطيف أو موجة الأغنية كاملة
+ * في الذاكرة (أغنية 10 دقائق: ملفات مؤقتة على القرص، وعشرات
+ * الميغابايت RAM عدا ORT).
  *
- * الوضع التلقائي: يبدأ بـVoc_FT، يقيس زمن ثاني chunk (بعد إحماء)،
- * فإن تنبأ بزمن كلي > 480 ثانية أو كانت الذاكرة المتاحة < 2.2GB
- * أعاد البدء بنموذج 9703 السريع. المستخدم لا يختار.
+ * وصفة الدقة (قياس المهرجانات 2026-12-29، MAHRAGAN-ACCURACY-AR.md):
+ * كل نموذج بـn_fft الذي تدرّب عليه رسميًا في UVR مع تعويضه الرسمي،
+ * وبوابة خفيفة c=0.02 لكل الطبقات. ثلاث طبقات تلقائية يختار بينها
+ * قياس زمن ثاني chunk لـVoc_FT (بعد إحماء) بحدّ 480 ثانية:
+ *  1. كاملة: Voc_FT ‏7680×1.021 + Inst_HQ_4 ‏5120×1.01 بدمج نشاط
+ *     w_max=0.35 (جلستان متعاقبتان لا متزامنتان)، ثم البوابة.
+ *  2. متوسطة: Voc_FT وحده + البوابة (أيضًا عند غياب/فشل Inst_HQ_4).
+ *  3. رجوع سريع: 9703 ‏6144×1.035 + البوابة، إن تنبّأ القياس بأن
+ *     المتوسطة نفسها ستتجاوز الحدّ أو الذاكرة المتاحة < 2.2GB.
+ * المستخدم لا يختار؛ وضع واحد تلقائي.
  */
 class Separator(private val context: Context? = null) {
 
@@ -110,20 +128,31 @@ class Separator(private val context: Context? = null) {
 
         val mixTemp = File(outDir, ".naqaa_mix_pcm16.tmp")
         val musicTemp = File(outDir, ".naqaa_music_float.tmp")
+        val vocTemp = File(outDir, ".naqaa_voc_float.tmp")
+        val instTemp = File(outDir, ".naqaa_inst_float.tmp")
+        val blendTemp = File(outDir, ".naqaa_blend_float.tmp")
         val vocalsFile = File(outDir, "vocals.wav")
         val musicFile = File(outDir, "music.wav")
         try {
             // 1) فك الترميز إلى ستيريو 44100 PCM16 في ملف مؤقت
-            val frames = decodeToPcm16(input, mixTemp) { frac ->
+            val frames = decodeToPcm16(
+                input, mixTemp, config.trimStartMs, config.trimEndMs
+            ) { frac ->
                 onProgress(SeparationProgress("decode", 0.05 * frac, null))
             }
             if (frames <= 0L) throw IOException("لم يُفك أي صوت من الملف")
             checkCancelled()
 
-            // 2) اختيار النموذج والفصل المتدفق
+            // 2) اختيار الطبقة والفصل المتدفق
             val vocFt = ModelSpec.VOC_FT.copy(path = config.modelVocFtPath)
             val fast = ModelSpec.FAST_9703.copy(path = config.modelFastPath)
-            val outcome = runWithAutoFallback(vocFt, fast, config.choice, mixTemp, frames, musicTemp, onProgress)
+            val instHq4 = config.modelInstHq4Path
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { ModelSpec.INST_HQ4.copy(path = it) }
+            val outcome = runWithAutoTiers(
+                vocFt, instHq4, fast, config.choice, mixTemp, frames,
+                vocTemp, instTemp, blendTemp, musicTemp, onProgress
+            )
 
             // 3) كتابة WAV النهائية + peaks
             onProgress(SeparationProgress("finalize", 0.92, null))
@@ -139,7 +168,7 @@ class Separator(private val context: Context? = null) {
                 durationMs = frames * 1000L / SAMPLE_RATE,
                 peaksVocals = peaksV,
                 peaksMusic = peaksM,
-                modelUsed = outcome.spec.id,
+                modelUsed = outcome.modelUsed,
                 elapsedMs = (System.nanoTime() - t0) / 1_000_000L,
                 frames = frames
             )
@@ -152,6 +181,9 @@ class Separator(private val context: Context? = null) {
         } finally {
             mixTemp.delete()
             musicTemp.delete()
+            vocTemp.delete()
+            instTemp.delete()
+            blendTemp.delete()
         }
     }
 
@@ -163,26 +195,63 @@ class Separator(private val context: Context? = null) {
     // اختيار النموذج / الرجوع التلقائي
     // ------------------------------------------------------------------
 
+    /**
+     * معاملات كل نموذج كما في UVR الرسمي (model_data.json): n_fft الذي
+     * تدرّب عليه النموذج فعلًا وتعويضه الرسمي، لا تقريبًا. البوابة
+     * c=0.02 لكل الطبقات (البوابة القوية تضرّ المهرجان بالقياس).
+     * primaryIsVocals=false لنموذج الموسيقى Inst_HQ_4: مساره الأساسي
+     * موسيقى، ويُدمج مع صوت Voc_FT بدمج النشاط قبل البوابة.
+     */
     private data class ModelSpec(
-        val id: String, val path: String, val nFft: Int, val dimF: Int, val gateC: Float
+        val id: String, val path: String, val nFft: Int, val dimF: Int,
+        val gateC: Float, val compensate: Float, val primaryIsVocals: Boolean
     ) {
         companion object {
-            val VOC_FT = ModelSpec("voc_ft", "", nFft = 6144, dimF = 3072, gateC = 0.08f)
-            val FAST_9703 = ModelSpec("9703", "", nFft = 4096, dimF = 2048, gateC = 0.25f)
+            val VOC_FT = ModelSpec(
+                "voc_ft", "", nFft = 7680, dimF = 3072,
+                gateC = 0.02f, compensate = 1.021f, primaryIsVocals = true
+            )
+            val INST_HQ4 = ModelSpec(
+                "inst_hq4", "", nFft = 5120, dimF = 2560,
+                gateC = 0.02f, compensate = 1.01f, primaryIsVocals = false
+            )
+            val FAST_9703 = ModelSpec(
+                "9703", "", nFft = 6144, dimF = 2048,
+                gateC = 0.02f, compensate = 1.035f, primaryIsVocals = true
+            )
         }
     }
 
-    private class RunOutcome(val spec: ModelSpec, val peak: Float)
+    private enum class Tier { FULL, MEDIUM, FAST }
+
+    private class RunOutcome(val modelUsed: String, val peak: Float)
     private class RestartWithFast : Exception()
 
-    private fun runWithAutoFallback(
-        vocFt: ModelSpec, fast: ModelSpec, choice: ModelChoice,
-        mixTemp: File, frames: Long, musicTemp: File,
+    /**
+     * الطبقات الثلاث التلقائية. تمريرة Voc_FT واحدة مشتركة بين الكاملة
+     * والمتوسطة (قرار الطبقة بعد ثاني chunk لا يهدر عملًا)، وجلسة
+     * Inst_HQ_4 تُفتح بعد إغلاق جلسة Voc_FT (متعاقبتان لا متزامنتان).
+     * غياب Inst_HQ_4 أو فشل تمريرته = متوسطة بنفس صوت Voc_FT المحسوب.
+     */
+    private fun runWithAutoTiers(
+        vocFt: ModelSpec, instHq4: ModelSpec?, fast: ModelSpec,
+        choice: ModelChoice, mixTemp: File, frames: Long,
+        vocTemp: File, instTemp: File, blendTemp: File, musicTemp: File,
         onProgress: (SeparationProgress) -> Unit
     ): RunOutcome {
         val vocExists = File(vocFt.path).isFile
         val fastExists = File(fast.path).isFile
+        val hq4Exists = instHq4 != null && File(instHq4.path).isFile
         require(vocExists || fastExists) { "لا يوجد أي نموذج فصل في المسارات المعطاة" }
+
+        fun runFastTier(): RunOutcome {
+            if (!fastExists) throw IOException("نموذج 9703 غير موجود: ${fast.path}")
+            runModelPass(fast, mixTemp, frames, vocTemp, 0.05, 0.89, onProgress)
+            val peak = gateAndEmitMusic(
+                mixTemp, frames, vocTemp, musicTemp, fast.gateC, 0.89, 0.92, onProgress
+            )
+            return RunOutcome(fast.id, peak)
+        }
 
         val startFast = when (choice) {
             ModelChoice.FAST_9703 -> true
@@ -190,20 +259,60 @@ class Separator(private val context: Context? = null) {
             ModelChoice.AUTO -> !vocExists ||
                 (fastExists && availableMemoryBytes() < MIN_MEMORY_FOR_VOC_FT)
         }
-        if (startFast) {
-            if (!fastExists) throw IOException("نموذج 9703 غير موجود: ${fast.path}")
-            return runModel(fast, mixTemp, frames, musicTemp, onProgress, allowFallback = false)
-        }
+        if (startFast) return runFastTier()
         if (!vocExists) throw IOException("نموذج Voc_FT غير موجود: ${vocFt.path}")
-        return try {
-            runModel(
-                vocFt, mixTemp, frames, musicTemp, onProgress,
-                allowFallback = choice == ModelChoice.AUTO && fastExists
+
+        // الطبقة المبدئية قبل القياس: كاملة إن وُجد HQ_4 (ملفات قصيرة
+        // لا تصل لقياس ثاني chunk تكمل كاملة؛ زمنها صغير أصلًا).
+        var tier = if (hq4Exists) Tier.FULL else Tier.MEDIUM
+        val autoDecide = choice == ModelChoice.AUTO
+        try {
+            runModelPass(
+                vocFt, mixTemp, frames, vocTemp, 0.05, 0.55, onProgress,
+                initialExtraRatio = if (tier == Tier.FULL) HQ4_TIME_RATIO else 0.0,
+                onSecondChunk = if (!autoDecide) null else { chunkSec, chunks ->
+                    // توقّع المتوسطة والكاملة من زمن ثاني chunk كما في التقرير:
+                    // كاملة = chunk × العدد × (1 + 5.2/6.5) × 1.15
+                    val predictedMedium = chunkSec * chunks * 1.15
+                    val predictedFull =
+                        chunkSec * chunks * (1.0 + HQ4_TIME_RATIO) * 1.15
+                    when {
+                        (predictedMedium > MAX_PREDICTED_SECONDS ||
+                            availableMemoryBytes() < MIN_MEMORY_FOR_VOC_FT) &&
+                            fastExists -> throw RestartWithFast()
+                        hq4Exists && predictedFull <= MAX_PREDICTED_SECONDS ->
+                            tier = Tier.FULL
+                        else -> tier = Tier.MEDIUM
+                    }
+                    if (tier == Tier.FULL) chunks * HQ4_TIME_RATIO else 0.0
+                }
             )
         } catch (r: RestartWithFast) {
             onProgress(SeparationProgress("fallback", 0.05, null))
-            runModel(fast, mixTemp, frames, musicTemp, onProgress, allowFallback = false)
+            return runFastTier()
         }
+
+        if (tier == Tier.FULL && instHq4 != null) {
+            try {
+                runModelPass(instHq4, mixTemp, frames, instTemp, 0.55, 0.89, onProgress)
+                blendActivity(mixTemp, frames, vocTemp, instTemp, blendTemp)
+                val peak = gateAndEmitMusic(
+                    mixTemp, frames, blendTemp, musicTemp, vocFt.gateC,
+                    0.89, 0.92, onProgress
+                )
+                return RunOutcome("${vocFt.id}+${instHq4.id}", peak)
+            } catch (e: SeparationCancelledException) {
+                throw e
+            } catch (e: Exception) {
+                // فشل نموذج الموسيقى لا يكسر الفصل: متوسطة بصوت Voc_FT
+                // المحسوب فعلًا، دون إعادة تمريرته.
+                onProgress(SeparationProgress("fallback", 0.89, null))
+            }
+        }
+        val peak = gateAndEmitMusic(
+            mixTemp, frames, vocTemp, musicTemp, vocFt.gateC, 0.55, 0.92, onProgress
+        )
+        return RunOutcome(vocFt.id, peak)
     }
 
     /** الذاكرة المتاحة تقريبًا: /proc/meminfo ثم ActivityManager. */
@@ -231,13 +340,27 @@ class Separator(private val context: Context? = null) {
     }
 
     // ------------------------------------------------------------------
-    // تشغيل نموذج واحد: chunks + استدلال + خط بوابة متدفق
+    // تمريرة نموذج واحد: chunks + استدلال → مسار أساسي float مؤقت
     // ------------------------------------------------------------------
 
-    private fun runModel(
-        spec: ModelSpec, mixTemp: File, frames: Long, musicTemp: File,
-        onProgress: (SeparationProgress) -> Unit, allowFallback: Boolean
-    ): RunOutcome {
+    /**
+     * يشغّل نموذجًا واحدًا على الخلطة ويكتب مساره الأساسي (صوتًا أو
+     * موسيقى بحسب spec.primaryIsVocals، مضروبًا في تعويضه الرسمي)
+     * ستيريو float interleaved إلى [stemTemp]. الجلسة تُغلق قبل العودة
+     * دائمًا، فالطبقة الكاملة جلستان متعاقبتان لا متزامنتان.
+     *
+     * [onSecondChunk] يُستدعى بعد ثاني chunk (الأول إحماء) بزمنه وعدد
+     * الـchunks الكلي لقرار الطبقة؛ يعيد عدد chunks مكافئة إضافية
+     * متبقية بعد هذه التمريرة لحساب ETA (تمريرة HQ_4)، أو يرمي
+     * [RestartWithFast]. [initialExtraRatio] تقدير ETA قبل القرار.
+     */
+    private fun runModelPass(
+        spec: ModelSpec, mixTemp: File, frames: Long, stemTemp: File,
+        progressFrom: Double, progressTo: Double,
+        onProgress: (SeparationProgress) -> Unit,
+        initialExtraRatio: Double = 0.0,
+        onSecondChunk: ((chunkSec: Double, chunks: Int) -> Double)? = null
+    ) {
         val totalStftFrames = (1L + frames / HOP).toInt()
         val starts = chunkStarts(totalStftFrames)
         val env = OrtEnvironment.getEnvironment()
@@ -251,7 +374,7 @@ class Separator(private val context: Context? = null) {
             tryInvokeBoolean(this, "setMemoryPatternOptimization", false)
         }
         var session: OrtSession? = null
-        val musicOut = BufferedOutputStream(FileOutputStream(musicTemp), 1 shl 16)
+        val stemOut = BufferedOutputStream(FileOutputStream(stemTemp), 1 shl 16)
         try {
             session = env.createSession(spec.path, options)
             val inputName = session.inputNames.firstOrNull()
@@ -261,9 +384,10 @@ class Separator(private val context: Context? = null) {
                 .allocateDirect(4 * spec.dimF * DIM_T * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
 
-            val pipeline = Pipeline(spec, Pcm16StereoFile(mixTemp, frames), frames, musicOut)
+            val pipeline = Pipeline(spec, Pcm16StereoFile(mixTemp, frames), frames, stemOut)
             var chunkTimeSum = 0.0
             var chunkTimeCount = 0
+            var extraChunks = initialExtraRatio * starts.size
 
             for ((index, start) in starts.withIndex()) {
                 checkCancelled()
@@ -283,36 +407,252 @@ class Separator(private val context: Context? = null) {
                     tensor.close()
                 }
                 val nextStart = if (index + 1 < starts.size) starts[index + 1] else totalStftFrames
-                pipeline.emitVocalFramesUpTo(nextStart)
+                pipeline.emitPrimaryFramesUpTo(nextStart)
                 val chunkSec = (System.nanoTime() - chunkT0) / 1e9
 
-                // قرار الرجوع: بعد ثاني chunk (الأول إحماء)
-                if (allowFallback && index == 1 && starts.size > 2) {
-                    val predicted = chunkSec * starts.size * 1.15
-                    if (predicted > MAX_PREDICTED_SECONDS ||
-                        availableMemoryBytes() < MIN_MEMORY_FOR_VOC_FT
-                    ) {
-                        throw RestartWithFast()
-                    }
+                // قرار الطبقة: بعد ثاني chunk (الأول إحماء)
+                if (onSecondChunk != null && index == 1 && starts.size > 2) {
+                    extraChunks = onSecondChunk(chunkSec, starts.size)
                 }
                 if (index >= 1) { chunkTimeSum += chunkSec; chunkTimeCount++ }
                 val avg = if (chunkTimeCount > 0) chunkTimeSum / chunkTimeCount else chunkSec
-                val eta = avg * (starts.size - index - 1) * 1.15
+                val eta = avg * (starts.size - index - 1 + extraChunks) * 1.15
                 onProgress(
                     SeparationProgress(
                         "separate",
-                        0.05 + 0.85 * (index + 1).toDouble() / starts.size,
+                        progressFrom + (progressTo - progressFrom) *
+                            (index + 1).toDouble() / starts.size,
                         eta
                     )
                 )
             }
             pipeline.finish()
-            musicOut.flush()
-            return RunOutcome(spec, max(pipeline.peakMusic, pipeline.peakVocals))
+            stemOut.flush()
         } finally {
-            try { musicOut.close() } catch (_: Exception) {}
+            try { stemOut.close() } catch (_: Exception) {}
             try { session?.close() } catch (_: Exception) {}
             try { options.close() } catch (_: Exception) {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // دمج النشاط (الطبقة الكاملة): V = (1-w)·V_ft + w·(mix − A_hq4)
+    // ------------------------------------------------------------------
+
+    /**
+     * وزن نموذج الموسيقى w يتبع نشاط صوت Voc_FT: لكل إطار 1024 عينة
+     * ratio = RMS(V_ft)/(RMS(mix)+1e-9) على القناتين معًا،
+     * w = 0.35·clip((ratio−0.08)/0.25, 0, 1)، ثم تنعيم بمتوسط متحرك
+     * 9 إطارات (boxcar، حواف nearest). حين الصوت صامت يذهب w لصفر،
+     * فلا يترك نموذج الموسيقى بيتًا في مقدمة «صوت فقط» (بالقياس:
+     * الدمج الساذج بلا نشاط انهار بصمت المقدمة من ‎-59.5 إلى ‎-44.2).
+     * العينات بعد آخر إطار كامل تأخذ w الأخير (pad edge كما في القياس).
+     */
+    private fun blendActivity(
+        mixTemp: File, frames: Long, vocTemp: File, instTemp: File, blendTemp: File
+    ) {
+        val mix = Pcm16StereoFile(mixTemp, frames)
+        val voc = FloatStereoFile(vocTemp, frames)
+        val inst = FloatStereoFile(instTemp, frames)
+        try {
+            // 1) أوزان الإطارات من RMS الصوت والخلطة
+            val numW = max(1L, frames / ACTIVITY_FRAME).toInt()
+            val wRaw = FloatArray(numW)
+            val mixBlock = FloatArray(ACTIVITY_FRAME * 2)
+            val vocBlock = FloatArray(ACTIVITY_FRAME * 2)
+            for (i in 0 until numW) {
+                checkCancelled()
+                val start = i.toLong() * ACTIVITY_FRAME
+                val count = min(ACTIVITY_FRAME.toLong(), frames - start).toInt()
+                mix.readBlock(start, count, mixBlock)
+                voc.readBlock(start, count, vocBlock)
+                var sumMix = 0.0
+                var sumVoc = 0.0
+                for (j in 0 until count * 2) {
+                    sumMix += mixBlock[j].toDouble() * mixBlock[j]
+                    sumVoc += vocBlock[j].toDouble() * vocBlock[j]
+                }
+                val rmsMix = sqrt(sumMix / (count * 2))
+                val rmsVoc = sqrt(sumVoc / (count * 2))
+                val ratio = rmsVoc / (rmsMix + 1e-9)
+                wRaw[i] = (ACTIVITY_W_MAX *
+                    ((ratio - ACTIVITY_RATIO_LO) / ACTIVITY_RATIO_SPAN)
+                        .coerceIn(0.0, 1.0)).toFloat()
+            }
+            // تنعيم boxcar 9 إطارات بحواف nearest (تكرار الطرف)
+            val half = ACTIVITY_SMOOTH_FRAMES / 2
+            val w = FloatArray(numW)
+            for (i in 0 until numW) {
+                var sum = 0f
+                for (d in -half..half) {
+                    sum += wRaw[(i + d).coerceIn(0, numW - 1)]
+                }
+                w[i] = sum / ACTIVITY_SMOOTH_FRAMES
+            }
+
+            // 2) الدمج عيّنة بعيّنة متدفقًا إلى ملف float مؤقت
+            val out = BufferedOutputStream(FileOutputStream(blendTemp), 1 shl 16)
+            try {
+                val block = 8192
+                val mixB = FloatArray(block * 2)
+                val vocB = FloatArray(block * 2)
+                val instB = FloatArray(block * 2)
+                val outB = FloatArray(block * 2)
+                val outBytes = ByteBuffer.allocate(block * 2 * 4)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                var done = 0L
+                while (done < frames) {
+                    checkCancelled()
+                    val count = min(block.toLong(), frames - done).toInt()
+                    mix.readBlock(done, count, mixB)
+                    voc.readBlock(done, count, vocB)
+                    inst.readBlock(done, count, instB)
+                    for (i in 0 until count) {
+                        val wi = w[min(((done + i) / ACTIVITY_FRAME).toInt(), numW - 1)]
+                        val keep = 1f - wi
+                        outB[2 * i] = keep * vocB[2 * i] +
+                            wi * (mixB[2 * i] - instB[2 * i])
+                        outB[2 * i + 1] = keep * vocB[2 * i + 1] +
+                            wi * (mixB[2 * i + 1] - instB[2 * i + 1])
+                    }
+                    outBytes.clear()
+                    outBytes.asFloatBuffer().put(outB, 0, count * 2)
+                    out.write(outBytes.array(), 0, count * 2 * 4)
+                    done += count
+                }
+                out.flush()
+            } finally {
+                try { out.close() } catch (_: Exception) {}
+            }
+        } finally {
+            mix.close(); voc.close(); inst.close()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // البوابة الطيفية: A = mix − V؛ g = |SA|/(|SA| + c·|SV|)؛ A' = g·SA
+    // ------------------------------------------------------------------
+
+    /**
+     * بوابة 8192/1024 على مسار الموسيقى كما في القياس تمامًا، ثم
+     * V' = mix − A' ضمنيًا عند كتابة الملفات النهائية. يكتب A' ستيريو
+     * float إلى [musicTemp] ويعيد ذروة max(|A'|,|V'|) للتطبيع المشترك.
+     */
+    private fun gateAndEmitMusic(
+        mixTemp: File, frames: Long, vocalTemp: File, musicTemp: File,
+        gateC: Float, progressFrom: Double, progressTo: Double,
+        onProgress: (SeparationProgress) -> Unit
+    ): Float {
+        val mix = Pcm16StereoFile(mixTemp, frames)
+        val voc = FloatStereoFile(vocalTemp, frames)
+        val totalFrames = (1L + frames / HOP).toInt()
+        val window = hannPeriodic(GATE_N_FFT)
+        val fft = Fft(GATE_N_FFT)
+        val re = FloatArray(GATE_N_FFT)
+        val im = FloatArray(GATE_N_FFT)
+        val timeL = FloatArray(GATE_N_FFT)
+        val timeR = FloatArray(GATE_N_FFT)
+        val mixL = FloatArray(GATE_N_FFT)
+        val mixR = FloatArray(GATE_N_FFT)
+        val vocL = FloatArray(GATE_N_FFT)
+        val vocR = FloatArray(GATE_N_FFT)
+        val mixBytes = ByteArray(GATE_N_FFT * 4)
+        val vocBytes = ByteArray(GATE_N_FFT * 8)
+        val bins = GATE_N_FFT / 2 + 1
+        val gateVRe = FloatArray(2 * bins)
+        val gateVIm = FloatArray(2 * bins)
+        val musicOla = OlaRing(1 shl 18)
+        var peak = 0f
+        var nextEmitSample = 0L
+        val emitBlock = FloatArray(8192 * 2)
+        val emitBytes = ByteBuffer.allocate(8192 * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        val mixBlock = FloatArray(8192 * 2)
+
+        val musicOut = BufferedOutputStream(FileOutputStream(musicTemp), 1 shl 16)
+        try {
+            fun emitAvailable(limit: Long) {
+                val upTo = min(frames, limit)
+                while (nextEmitSample < upTo) {
+                    val count = min(8192L, upTo - nextEmitSample).toInt()
+                    mix.readBlock(nextEmitSample, count, mixBlock)
+                    for (i in 0 until count) {
+                        val s = nextEmitSample + i
+                        val aL = musicOla.sample(s, 0)
+                        val aR = musicOla.sample(s, 1)
+                        peak = max(peak, max(abs(aL), abs(aR)))
+                        peak = max(
+                            peak,
+                            max(abs(mixBlock[2 * i] - aL), abs(mixBlock[2 * i + 1] - aR))
+                        )
+                        emitBlock[2 * i] = aL
+                        emitBlock[2 * i + 1] = aR
+                    }
+                    emitBytes.clear()
+                    emitBytes.asFloatBuffer().put(emitBlock, 0, count * 2)
+                    musicOut.write(emitBytes.array(), 0, count * 2 * 4)
+                    nextEmitSample += count
+                    musicOla.dropBefore(nextEmitSample)
+                }
+            }
+
+            for (g in 0 until totalFrames) {
+                checkCancelled()
+                val a = g.toLong() * HOP - GATE_N_FFT / 2
+                mix.readSegment(a, GATE_N_FFT, mixL, mixR, mixBytes)
+                voc.readSegment(a, GATE_N_FFT, vocL, vocR, vocBytes)
+                for (ch in 0 until 2) {
+                    val vocSeg = if (ch == 0) vocL else vocR
+                    val mixSeg = if (ch == 0) mixL else mixR
+                    // طيف الصوت V
+                    for (i in 0 until GATE_N_FFT) {
+                        re[i] = vocSeg[i] * window[i]
+                        im[i] = 0f
+                    }
+                    fft.forward(re, im, 0)
+                    System.arraycopy(re, 0, gateVRe, ch * bins, bins)
+                    System.arraycopy(im, 0, gateVIm, ch * bins, bins)
+                    // طيف الموسيقى A = mix − V ثم البوابة عليه
+                    for (i in 0 until GATE_N_FFT) {
+                        re[i] = (mixSeg[i] - vocSeg[i]) * window[i]
+                        im[i] = 0f
+                    }
+                    fft.forward(re, im, 0)
+                    for (f in 0 until bins) {
+                        val aRe = re[f]; val aIm = im[f]
+                        val vRe = gateVRe[ch * bins + f]
+                        val vIm = gateVIm[ch * bins + f]
+                        val magA = sqrt(aRe * aRe + aIm * aIm)
+                        val magV = sqrt(vRe * vRe + vIm * vIm)
+                        val gain = magA / (magA + gateC * magV + 1e-12f)
+                        re[f] = aRe * gain
+                        im[f] = aIm * gain
+                    }
+                    for (f in 1 until GATE_N_FFT / 2) {
+                        re[GATE_N_FFT - f] = re[f]
+                        im[GATE_N_FFT - f] = -im[f]
+                    }
+                    fft.inverse(re, im, 0)
+                    System.arraycopy(re, 0, if (ch == 0) timeL else timeR, 0, GATE_N_FFT)
+                }
+                musicOla.addFrame(a, timeL, timeR, window, GATE_N_FFT)
+                emitAvailable((g + 1).toLong() * HOP - GATE_N_FFT / 2)
+                if (g % 64 == 0 || g == totalFrames - 1) {
+                    onProgress(
+                        SeparationProgress(
+                            "separate",
+                            progressFrom + (progressTo - progressFrom) *
+                                (g + 1).toDouble() / totalFrames,
+                            0.0
+                        )
+                    )
+                }
+            }
+            emitAvailable(frames)
+            musicOut.flush()
+            return peak
+        } finally {
+            try { musicOut.close() } catch (_: Exception) {}
+            mix.close(); voc.close()
         }
     }
 
@@ -344,30 +684,44 @@ class Separator(private val context: Context? = null) {
         const val GATE_N_FFT = 8192
         private const val MAX_PREDICTED_SECONDS = 480.0
         private const val MIN_MEMORY_FOR_VOC_FT = 2_200_000_000L
+
+        // نسبة زمن chunk ‏Inst_HQ_4 إلى Voc_FT بالقياس (5.2/6.5 ثانية)
+        private const val HQ4_TIME_RATIO = 5.2 / 6.5
+
+        // دمج النشاط: إطار 1024 عينة، w_max=0.35، عتبة 0.08 ومدى 0.25،
+        // تنعيم boxcar ‏9 إطارات — كلها كما قِيست في تقرير المهرجانات.
+        private const val ACTIVITY_FRAME = 1024
+        private const val ACTIVITY_W_MAX = 0.35
+        private const val ACTIVITY_RATIO_LO = 0.08
+        private const val ACTIVITY_RATIO_SPAN = 0.25
+        private const val ACTIVITY_SMOOTH_FRAMES = 9
     }
 
     // ==================================================================
-    // خط المعالجة المتدفق: تجميع طيف الصوت ← iSTFT ← بوابة ← iSTFT
+    // خط تمريرة نموذج: تجميع طيف المسار الأساسي ← iSTFT ← ملف float
     // ==================================================================
 
+    /**
+     * STFT مركزي Hann بـn_fft النموذج، chunks ‏256 بقفزة 192 وأوزان
+     * raised-cosine على التداخل، الحزم فوق dimF صفر، تعويض رسمي على
+     * الطيف قبل iSTFT، وإصدار عينات المسار الأساسي متدفقًا إلى ملف
+     * float مؤقت. البوابة/الدمج خطوات لاحقة مستقلة على الملفات.
+     */
     private inner class Pipeline(
         private val spec: ModelSpec,
         private val mix: Pcm16StereoFile,
         private val totalSamples: Long,
-        private val musicFloatOut: BufferedOutputStream
+        private val stemFloatOut: BufferedOutputStream
     ) {
         private val nFft = spec.nFft
         private val dimF = spec.dimF
         private val totalFrames = (1L + totalSamples / HOP).toInt()
         private val window = hannPeriodic(nFft)
-        private val gateWindow = hannPeriodic(GATE_N_FFT)
         private val fftModel = Fft(nFft)
-        private val fftGate = Fft(GATE_N_FFT)
-        private val re = FloatArray(GATE_N_FFT)
-        private val im = FloatArray(GATE_N_FFT)
-        private val timeL = FloatArray(GATE_N_FFT)
-        private val timeR = FloatArray(GATE_N_FFT)
-
+        private val re = FloatArray(max(nFft, GATE_N_FFT))
+        private val im = FloatArray(max(nFft, GATE_N_FFT))
+        private val timeL = FloatArray(max(nFft, GATE_N_FFT))
+        private val timeR = FloatArray(max(nFft, GATE_N_FFT))
         // مقطع عينات chunk واحد وtmp بإطار-أولًا [t][4][dimF]
         private val segLen = (DIM_T - 1) * HOP + nFft
         private val segL = FloatArray(segLen)
@@ -381,7 +735,7 @@ class Separator(private val context: Context? = null) {
         private val accWeights = FloatArray(accCap)
         private var accBaseFrame = 0
         private var accHeadSlot = 0
-        private var nextVocalFrameToEmit = 0
+        private var nextPrimaryFrameToEmit = 0
         private val chunkWeights = FloatArray(DIM_T).also { w ->
             // ramp جيبي 64 إطارًا على الطرفين كما في قياس الدقة:
             // r[i] = 0.5 - 0.5·cos(π·i/63)، i=0..63
@@ -393,27 +747,12 @@ class Separator(private val context: Context? = null) {
             }
         }
 
-        private val vocalOla = OlaRing(1 shl 18)
-        private val musicOla = OlaRing(1 shl 18)
-        private var vocalFinalizedExclusive = Long.MIN_VALUE / 4
-        private var musicFinalizedExclusive = Long.MIN_VALUE / 4
-        private var nextGateFrame = 0
+        private val primaryOla = OlaRing(1 shl 18)
+        private var primaryFinalizedExclusive = Long.MIN_VALUE / 4
         private var nextEmitSample = 0L
-
-        private val gateMixL = FloatArray(GATE_N_FFT)
-        private val gateMixR = FloatArray(GATE_N_FFT)
-        private val gateBytes = ByteArray(GATE_N_FFT * 4)
-        private val gateVRe = FloatArray(2 * (GATE_N_FFT / 2 + 1))
-        private val gateVIm = FloatArray(2 * (GATE_N_FFT / 2 + 1))
 
         private val emitBlock = FloatArray(8192 * 2)
         private val emitBytes = ByteBuffer.allocate(8192 * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
-        private val mixBlock = FloatArray(8192 * 2)
-
-        var peakMusic = 0f
-            private set
-        var peakVocals = 0f
-            private set
 
         /** STFT لـchunk يبدأ عند إطار start وكتابته في مدخل النموذج [1,4,dimF,256]. */
         fun buildChunkInput(start: Int, input: java.nio.FloatBuffer) {
@@ -489,7 +828,7 @@ class Separator(private val context: Context? = null) {
             }
         }
 
-        /** إضافة مخرج chunk (طيف الصوت) إلى المجمّع بالوزن الجيبي. */
+        /** إضافة مخرج chunk (طيف المسار الأساسي) إلى المجمّع بالوزن الجيبي. */
         fun addChunkOutput(start: Int, output: java.nio.FloatBuffer) {
             transposeBufferToTmp(output)
             val frameFloats = 4 * dimF
@@ -511,17 +850,18 @@ class Separator(private val context: Context? = null) {
         }
 
         /**
-         * إصدار إطارات طيف الصوت المكتملة (< frameExclusive):
-         * قسمة على مجموع الأوزان، الحزمة المحذوفة صفر، iSTFT تراكب-جمع،
-         * ثم تشغيل البوابة وإصدار عينات الموسيقى كلما اكتملت.
+         * إصدار إطارات طيف المسار الأساسي المكتملة (< frameExclusive):
+         * قسمة على مجموع الأوزان × التعويض الرسمي، الحزم فوق dimF
+         * صفر، تناظر هرميتي، iSTFT تراكب-جمع، ثم كتابة العينات
+         * المكتملة إلى ملف float المؤقت.
          */
-        fun emitVocalFramesUpTo(frameExclusive: Int) {
+        fun emitPrimaryFramesUpTo(frameExclusive: Int) {
             val limit = min(frameExclusive, totalFrames)
-            while (nextVocalFrameToEmit < limit) {
+            while (nextPrimaryFrameToEmit < limit) {
                 checkCancelled()
-                val frame = nextVocalFrameToEmit
+                val frame = nextPrimaryFrameToEmit
                 val slot = (accHeadSlot + (frame - accBaseFrame)) % accCap
-                val denom = max(accWeights[slot], 1e-6f)
+                val scale = spec.compensate / max(accWeights[slot], 1e-6f)
                 val slotBase = slot * 4 * dimF
                 for (ch in 0 until 2) {
                     java.util.Arrays.fill(re, 0, nFft, 0f)
@@ -529,10 +869,10 @@ class Separator(private val context: Context? = null) {
                     val reSrc = slotBase + (ch * 2) * dimF
                     val imSrc = slotBase + (ch * 2 + 1) * dimF
                     for (f in 0 until dimF) {
-                        re[f] = acc[reSrc + f] / denom
-                        im[f] = acc[imSrc + f] / denom
+                        re[f] = acc[reSrc + f] * scale
+                        im[f] = acc[imSrc + f] * scale
                     }
-                    // الحزمة الأخيرة (nFft/2) صفر؛ تناظر هرميتي للباقي
+                    // الحزمة الأخيرة (nFft/2) وما فوق dimF صفر؛ تناظر هرميتي للباقي
                     for (f in 1 until nFft / 2) {
                         re[nFft - f] = re[f]
                         im[nFft - f] = -im[f]
@@ -545,115 +885,35 @@ class Separator(private val context: Context? = null) {
                 accWeights[slot] = 0f
                 accHeadSlot = (accHeadSlot + 1) % accCap
                 accBaseFrame++
-                nextVocalFrameToEmit++
+                nextPrimaryFrameToEmit++
 
-                vocalOla.addFrame(frame.toLong() * HOP - nFft / 2, timeL, timeR, window, nFft)
-                vocalFinalizedExclusive = (frame + 1).toLong() * HOP - nFft / 2
-                processGateAvailable(flush = false)
-                emitMusicAvailable(flush = false)
+                primaryOla.addFrame(frame.toLong() * HOP - nFft / 2, timeL, timeR, window, nFft)
+                primaryFinalizedExclusive = (frame + 1).toLong() * HOP - nFft / 2
+                emitPrimaryAvailable(flush = false)
             }
         }
 
         fun finish() {
-            emitVocalFramesUpTo(totalFrames)
-            vocalFinalizedExclusive = totalSamples
-            processGateAvailable(flush = true)
-            musicFinalizedExclusive = totalSamples
-            emitMusicAvailable(flush = true)
+            emitPrimaryFramesUpTo(totalFrames)
+            primaryFinalizedExclusive = totalSamples
+            emitPrimaryAvailable(flush = true)
         }
 
-        // ---------------- البوابة الطيفية على مسار الموسيقى ----------------
-        // A = mix − V؛ ‏g = |SA|/(|SA| + c·|SV| + 1e-12)؛ ‏SA' = g·SA؛
-        // iSTFT إلى A'، وأخيرًا V' = mix − A' عند الإصدار.
-
-        private fun processGateAvailable(flush: Boolean) {
-            while (nextGateFrame < totalFrames) {
-                val a = nextGateFrame.toLong() * HOP - GATE_N_FFT / 2
-                val b = a + GATE_N_FFT
-                if (!flush) {
-                    val maxMapped = when {
-                        a < 0 -> max(b - 1, -a)
-                        b > totalSamples -> totalSamples - 1
-                        else -> b - 1
-                    }
-                    if (vocalFinalizedExclusive <= maxMapped) break
-                }
-                checkCancelled()
-                processGateFrame(nextGateFrame)
-                nextGateFrame++
-                musicFinalizedExclusive = nextGateFrame.toLong() * HOP - GATE_N_FFT / 2
-                emitMusicAvailable(flush = false)
-                val nextA = nextGateFrame.toLong() * HOP - GATE_N_FFT / 2
-                vocalOla.dropBefore(max(0L, nextA))
-            }
-        }
-
-        private fun processGateFrame(g: Int) {
-            val a = g.toLong() * HOP - GATE_N_FFT / 2
-            mix.readSegment(a, GATE_N_FFT, gateMixL, gateMixR, gateBytes)
-            val bins = GATE_N_FFT / 2 + 1
-            for (ch in 0 until 2) {
-                // طيف الصوت V (انعكاس عند الحواف كما في STFT مركزي)
-                for (i in 0 until GATE_N_FFT) {
-                    val mapped = reflectIndex(a + i, totalSamples)
-                    re[i] = vocalOla.sample(mapped, ch) * gateWindow[i]
-                    im[i] = 0f
-                }
-                fftGate.forward(re, im, 0)
-                System.arraycopy(re, 0, gateVRe, ch * bins, bins)
-                System.arraycopy(im, 0, gateVIm, ch * bins, bins)
-                // طيف الموسيقى A = mix − V
-                val mixSeg = if (ch == 0) gateMixL else gateMixR
-                for (i in 0 until GATE_N_FFT) {
-                    val mapped = reflectIndex(a + i, totalSamples)
-                    val v = vocalOla.sample(mapped, ch)
-                    re[i] = (mixSeg[i] - v) * gateWindow[i]
-                    im[i] = 0f
-                }
-                fftGate.forward(re, im, 0)
-                // تطبيق البوابة على SA
-                val c = spec.gateC
-                for (f in 0 until bins) {
-                    val aRe = re[f]; val aIm = im[f]
-                    val vRe = gateVRe[ch * bins + f]; val vIm = gateVIm[ch * bins + f]
-                    val magA = sqrt(aRe * aRe + aIm * aIm)
-                    val magV = sqrt(vRe * vRe + vIm * vIm)
-                    val gain = magA / (magA + c * magV + 1e-12f)
-                    re[f] = aRe * gain
-                    im[f] = aIm * gain
-                }
-                for (f in 1 until GATE_N_FFT / 2) {
-                    re[GATE_N_FFT - f] = re[f]
-                    im[GATE_N_FFT - f] = -im[f]
-                }
-                fftGate.inverse(re, im, 0)
-                System.arraycopy(re, 0, if (ch == 0) timeL else timeR, 0, GATE_N_FFT)
-            }
-            musicOla.addFrame(a, timeL, timeR, gateWindow, GATE_N_FFT)
-        }
-
-        /** إصدار عينات A' المكتملة إلى ملف float المؤقت وتتبع الذروة. */
-        private fun emitMusicAvailable(flush: Boolean) {
-            val limit = if (flush) totalSamples else min(totalSamples, musicFinalizedExclusive)
+        /** كتابة عينات المسار الأساسي المكتملة إلى ملف float المؤقت. */
+        private fun emitPrimaryAvailable(flush: Boolean) {
+            val limit = if (flush) totalSamples else min(totalSamples, primaryFinalizedExclusive)
             while (nextEmitSample < limit) {
                 val count = min(8192L, limit - nextEmitSample).toInt()
-                mix.readBlock(nextEmitSample, count, mixBlock)
                 for (i in 0 until count) {
                     val s = nextEmitSample + i
-                    val aL = musicOla.sample(s, 0)
-                    val aR = musicOla.sample(s, 1)
-                    val vL = mixBlock[2 * i] - aL
-                    val vR = mixBlock[2 * i + 1] - aR
-                    peakMusic = max(peakMusic, max(abs(aL), abs(aR)))
-                    peakVocals = max(peakVocals, max(abs(vL), abs(vR)))
-                    emitBlock[2 * i] = aL
-                    emitBlock[2 * i + 1] = aR
+                    emitBlock[2 * i] = primaryOla.sample(s, 0)
+                    emitBlock[2 * i + 1] = primaryOla.sample(s, 1)
                 }
                 emitBytes.clear()
                 emitBytes.asFloatBuffer().put(emitBlock, 0, count * 2)
-                musicFloatOut.write(emitBytes.array(), 0, count * 2 * 4)
+                stemFloatOut.write(emitBytes.array(), 0, count * 2 * 4)
                 nextEmitSample += count
-                musicOla.dropBefore(nextEmitSample)
+                primaryOla.dropBefore(nextEmitSample)
             }
         }
     }
@@ -707,6 +967,10 @@ class Separator(private val context: Context? = null) {
     /** ملف PCM16 ستيريو خام (بلا ترويسة) بقراءة عشوائية وانعكاس حواف. */
     private class Pcm16StereoFile(file: File, val frames: Long) {
         private val raf = RandomAccessFile(file, "r")
+
+        fun close() {
+            try { raf.close() } catch (_: Exception) {}
+        }
 
         fun readSegment(start: Long, length: Int, outL: FloatArray, outR: FloatArray, byteBuf: ByteArray) {
             val validStart = max(0L, start)
@@ -771,6 +1035,78 @@ class Separator(private val context: Context? = null) {
             (b[off].toInt() and 0xFF) or (b[off + 1].toInt() shl 8)
     }
 
+    /**
+     * ملف float ستيريو خام interleaved (بلا ترويسة، little-endian)
+     * بقراءة عشوائية وانعكاس حواف — صيغة المسارات المؤقتة بين الخطوات.
+     */
+    private class FloatStereoFile(file: File, val frames: Long) {
+        private val raf = RandomAccessFile(file, "r")
+
+        fun close() {
+            try { raf.close() } catch (_: Exception) {}
+        }
+
+        fun readSegment(start: Long, length: Int, outL: FloatArray, outR: FloatArray, byteBuf: ByteArray) {
+            val validStart = max(0L, start)
+            val validEnd = min(frames, start + length)
+            if (validEnd > validStart) {
+                val count = (validEnd - validStart).toInt()
+                raf.seek(validStart * 8)
+                raf.readFully(byteBuf, 0, count * 8)
+                val floats = ByteBuffer.wrap(byteBuf, 0, count * 8)
+                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                val dstOff = (validStart - start).toInt()
+                for (i in 0 until count) {
+                    outL[dstOff + i] = floats.get(2 * i)
+                    outR[dstOff + i] = floats.get(2 * i + 1)
+                }
+            }
+            // حواف منعكسة (reflect بلا تكرار نقطة الطرف)
+            if (start < 0) {
+                val edge = min(length.toLong(), -start).toInt()
+                for (i in 0 until edge) {
+                    copyReflected(start + i, start, length, outL, outR, i)
+                }
+            }
+            if (start + length > frames) {
+                val from = max(0L, frames - start).toInt()
+                for (i in from until length) {
+                    copyReflected(start + i, start, length, outL, outR, i)
+                }
+            }
+        }
+
+        private fun copyReflected(index: Long, segStart: Long, segLen: Int, outL: FloatArray, outR: FloatArray, dst: Int) {
+            val mapped = reflectIndex(index, frames)
+            val src = (mapped - segStart).toInt()
+            if (src in 0 until segLen) {
+                outL[dst] = outL[src]; outR[dst] = outR[src]
+            } else {
+                val buf = ByteArray(8)
+                raf.seek(mapped * 8)
+                raf.readFully(buf)
+                val floats = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                outL[dst] = floats.get(0)
+                outR[dst] = floats.get(1)
+            }
+        }
+
+        /** قراءة كتلة interleaved؛ خارج النطاق أصفار. */
+        fun readBlock(start: Long, count: Int, out: FloatArray) {
+            java.util.Arrays.fill(out, 0, count * 2, 0f)
+            val validStart = max(0L, start)
+            val validEnd = min(frames, start + count)
+            if (validEnd <= validStart) return
+            val n = (validEnd - validStart).toInt()
+            val buf = ByteArray(n * 8)
+            raf.seek(validStart * 8)
+            raf.readFully(buf)
+            val dstOff = ((validStart - start) * 2).toInt()
+            ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                .get(out, dstOff, n * 2)
+        }
+    }
+
     // ------------------------------------------------------------------
     // كتابة WAV النهائية من mix PCM16 + موسيقى float مؤقتة
     // ------------------------------------------------------------------
@@ -832,7 +1168,18 @@ class Separator(private val context: Context? = null) {
     // فك الترميز: MediaExtractor/MediaCodec → ستيريو 44100 PCM16
     // ------------------------------------------------------------------
 
-    private fun decodeToPcm16(input: File, mixTemp: File, onProgress: (Double) -> Unit): Long {
+    /**
+     * فك ترميز المسار الصوتي الأول (يعمل لملفات الصوت والفيديو على السواء).
+     * القصّ (trimStartMs/trimEndMs) بوابة على مخرجات فك الترميز فقط —
+     * لا يغيّر وصفة الفصل نفسها. بلا قصّ المسار مطابق تمامًا للسابق.
+     */
+    private fun decodeToPcm16(
+        input: File, mixTemp: File,
+        trimStartMs: Long = 0L, trimEndMs: Long = -1L,
+        onProgress: (Double) -> Unit
+    ): Long {
+        val trimStartUs = trimStartMs.coerceAtLeast(0L) * 1000L
+        val trimEndUs = if (trimEndMs > 0) trimEndMs * 1000L else -1L
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         var resampler: StereoResampler? = null
@@ -873,9 +1220,17 @@ class Separator(private val context: Context? = null) {
             }
             if (trackIndex < 0 || format == null) throw IOException("لا يوجد مسار صوتي في الملف")
             extractor.selectTrack(trackIndex)
+            if (trimStartUs > 0) {
+                extractor.seekTo(trimStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
             val mime = format.getString(MediaFormat.KEY_MIME)!!
-            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION))
+            val fullDurationUs = if (format.containsKey(MediaFormat.KEY_DURATION))
                 format.getLong(MediaFormat.KEY_DURATION) else -1L
+            val durationUs = when {
+                trimEndUs > trimStartUs -> trimEndUs - trimStartUs
+                fullDurationUs > trimStartUs -> fullDurationUs - trimStartUs
+                else -> fullDurationUs
+            }
             var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE))
                 format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else SAMPLE_RATE
             var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
@@ -901,7 +1256,10 @@ class Separator(private val context: Context? = null) {
                             ?: throw IOException("MediaCodec: لا مخزن إدخال")
                         inBuf.clear()
                         val sampleSize = extractor.sampleSize
-                        if (sampleSize > inBuf.capacity()) {
+                        if (trimEndUs > 0 && extractor.sampleTime >= trimEndUs) {
+                            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else if (sampleSize > inBuf.capacity()) {
                             throw IOException("عينة صوت أكبر من مخزن فك الترميز")
                         }
                         val size = extractor.readSampleData(inBuf, 0)
@@ -937,13 +1295,50 @@ class Separator(private val context: Context? = null) {
                         ) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
-                            decodePcmBlock(outBuf, pcmEncoding, channels, stereoBlock) { buf, n ->
-                                resampler?.push(buf, n)
+                            // بوابة القصّ: تخطي/اقتطاع إطارات خارج [البداية، النهاية)
+                            val bytesPerSample = when (pcmEncoding) {
+                                AudioFormat.ENCODING_PCM_FLOAT -> 4
+                                AudioFormat.ENCODING_PCM_8BIT -> 1
+                                else -> 2
+                            }
+                            val bytesPerFrame = bytesPerSample * max(1, channels)
+                            val bufferFrames = info.size / bytesPerFrame
+                            val bufferStartUs = info.presentationTimeUs
+                            var skipFrames = 0
+                            var keepFrames = bufferFrames
+                            if (trimStartUs > 0 && bufferStartUs < trimStartUs) {
+                                skipFrames = ((trimStartUs - bufferStartUs) *
+                                    sampleRate / 1_000_000L).toInt()
+                                    .coerceIn(0, bufferFrames)
+                            }
+                            if (trimEndUs > 0) {
+                                val keepFromUs = max(bufferStartUs, trimStartUs)
+                                val keepUs = trimEndUs - keepFromUs
+                                keepFrames = if (keepUs <= 0) 0 else min(
+                                    bufferFrames - skipFrames,
+                                    (keepUs * sampleRate / 1_000_000L).toInt()
+                                        .coerceAtLeast(0)
+                                )
+                            }
+                            if (keepFrames > 0) {
+                                outBuf.position(info.offset + skipFrames * bytesPerFrame)
+                                outBuf.limit(
+                                    info.offset + (skipFrames + keepFrames) * bytesPerFrame
+                                )
+                                decodePcmBlock(outBuf, pcmEncoding, channels, stereoBlock) { buf, n ->
+                                    resampler?.push(buf, n)
+                                }
                             }
                         }
                         codec.releaseOutputBuffer(outIndex, false)
-                        if (durationUs > 0 && info.presentationTimeUs > 0) {
-                            onProgress(min(1.0, info.presentationTimeUs.toDouble() / durationUs))
+                        if (durationUs > 0 && info.presentationTimeUs > trimStartUs) {
+                            onProgress(
+                                min(
+                                    1.0,
+                                    (info.presentationTimeUs - trimStartUs).toDouble() /
+                                        durationUs
+                                )
+                            )
                         }
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             outputDone = true

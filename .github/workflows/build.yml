@@ -3,7 +3,50 @@ on:
   push:
   workflow_dispatch:
 
+# CI هو ناشر خادم التحديث: يرفع حزم النماذج والـAPK إلى GitHub
+# Releases ويدفع updates/latest.json أخيرًا (دفعه يُظهر دايلوج التحديث).
+permissions:
+  contents: write
+
 jobs:
+  publish-models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish model packs to models-v1 release (missing only)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/packs
+          python3 - <<'PY' > /tmp/packs/list.txt
+          import json, os
+          m = json.load(open('updates/latest.json'))
+          for p in m['packs']:
+              print(os.path.basename(p['url']), p['sha256'], p['size'])
+          PY
+          cat /tmp/packs/list.txt
+          if ! gh release view models-v1 >/dev/null 2>&1; then
+            gh release create models-v1 --title "حزم نماذج نقاء" \
+              --notes "نماذج فصل الصوت (UVR MDX-Net): تُنزَّل مرة واحدة داخل التطبيق ويُتحقق من بصمتها SHA-256 قبل التفعيل."
+          fi
+          EXISTING=$(gh release view models-v1 --json assets --jq '.assets[].name')
+          while read -r NAME SHA SIZE; do
+            if echo "$EXISTING" | grep -qx "$NAME"; then
+              echo "pack already published: $NAME"
+              continue
+            fi
+            echo "downloading upstream $NAME"
+            curl -fL --retry 3 -o "/tmp/packs/$NAME" \
+              "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/$NAME"
+            echo "$SHA  /tmp/packs/$NAME" | sha256sum -c -
+            test "$(stat -c%s "/tmp/packs/$NAME")" = "$SIZE"
+            gh release upload models-v1 "/tmp/packs/$NAME" --clobber
+          done < /tmp/packs/list.txt
+          gh release view models-v1 --json assets \
+            --jq '.assets[] | "\(.name) \(.size)"'
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -18,35 +61,54 @@ jobs:
           flutter-version: '3.50.4'
           channel: stable
           cache: true
-      - name: Download separation models
-        run: |
-          mkdir -p assets/models
-          curl -L --retry 3 -o assets/models/UVR-MDX-NET-Voc_FT.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR-MDX-NET-Voc_FT.onnx
-          curl -L --retry 3 -o assets/models/UVR_MDXNET_1_9703.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR_MDXNET_1_9703.onnx
-          ls -la assets/models
+      # النماذج لم تعد داخل الـAPK (حزم تُنزَّل مرة واحدة من Releases)،
+      # فلا تنزيل نماذج هنا إطلاقًا.
       - run: flutter pub get
-      - run: flutter analyze lib/main.dart
-      - run: flutter build apk --release --target-platform android-arm64,android-x64
-      - name: Verify APK
+      - run: flutter analyze lib test
+      - run: flutter test
+      - name: Build small arm64 APK (for phones)
+        run: flutter build apk --release --target-platform android-arm64
+      - name: Verify APK is small, single-ABI, model-free
         run: |
-          ls -la build/app/outputs/flutter-apk/
-          sha256sum build/app/outputs/flutter-apk/app-release.apk
-          $ANDROID_HOME/build-tools/36.0.0/apksigner verify --print-certs build/app/outputs/flutter-apk/app-release.apk || $ANDROID_HOME/build-tools/*/apksigner verify --print-certs build/app/outputs/flutter-apk/app-release.apk
-          unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -E 'onnx|libonnxruntime|sample_mix' | head
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          ls -la "$APK"
+          sha256sum "$APK"
+          $ANDROID_HOME/build-tools/36.0.0/apksigner verify --print-certs "$APK" || $ANDROID_HOME/build-tools/*/apksigner verify --print-certs "$APK"
+          unzip -l "$APK" | grep -E 'lib/.*\.so' || true
+          if unzip -l "$APK" | grep -q '\.onnx'; then echo 'ERROR: model inside APK'; exit 1; fi
+          if unzip -l "$APK" | grep -E 'lib/(x86_64|armeabi-v7a|x86)/'; then echo 'ERROR: foreign ABI libs'; exit 1; fi
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libonnxruntime.so'
+          cp "$APK" naqaa-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
           name: naqaa-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: naqaa-arm64.apk
+      - name: Build x86_64 APK (emulator test only, never shipped)
+        env:
+          ORG_GRADLE_PROJECT_naqaaAbi: x86_64
+        run: |
+          # نسخة المحاكي فقط تشير لmanifest اختبار (build أعلى + دلتا
+          # صغيرة) لإثبات دايلوج التحديث والتنزيل والبصمة؛ نسخة arm64
+          # المشحونة تستخدم manifest الحقيقي دائمًا.
+          flutter build apk --release --target-platform android-x64 \
+            --dart-define=NAQAA_MANIFEST_URL=https://raw.githubusercontent.com/sasahussein01/naqaa-app/main/updates/test-latest.json
+          mkdir -p emulator-apk
+          cp build/app/outputs/flutter-apk/app-release.apk emulator-apk/app-release.apk
+          ls -la emulator-apk/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: naqaa-apk-x64
+          path: emulator-apk/app-release.apk
 
   emulator-test:
-    needs: build
+    needs: [build, publish-models]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: naqaa-apk
+          name: naqaa-apk-x64
           path: apk
       - name: Enable KVM
         run: |
@@ -65,3 +127,58 @@ jobs:
         with:
           name: naqaa-screenshots
           path: screenshots/
+
+  publish-release:
+    needs: [build, emulator-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: naqaa-apk
+          path: release-apk
+      - name: Publish APK to release and push manifest last
+        run: |
+          set -euo pipefail
+          VER=$(grep '^version:' pubspec.yaml | sed 's/version: *//;s/+.*//')
+          BUILD=$(grep '^version:' pubspec.yaml | sed 's/.*+//')
+          echo "version=$VER build=$BUILD"
+          ASSET="naqaa-$VER-arm64.apk"
+          cp release-apk/naqaa-arm64.apk "$ASSET"
+          ls -la "$ASSET"; sha256sum "$ASSET"
+          if ! gh release view "v$VER" >/dev/null 2>&1; then
+            python3 -c "import json;m=json.load(open('updates/latest.json'));print('\n'.join('- '+n for n in m['notesAr']))" > /tmp/notes.md
+            gh release create "v$VER" --title "نقاء $VER" --notes-file /tmp/notes.md
+          fi
+          gh release upload "v$VER" "$ASSET" --clobber
+          python3 - "$VER" "$BUILD" "$ASSET" <<'PY'
+          import hashlib, json, sys
+          ver, build, asset = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          data = open(asset, 'rb').read()
+          m = json.load(open('updates/latest.json'))
+          assert m['version'] == ver and m['build'] == build, (m['version'], m['build'])
+          m['apk'] = {
+              'url': f'https://github.com/sasahussein01/naqaa-app/releases/download/v{ver}/{asset}',
+              'size': len(data),
+              'sha256': hashlib.sha256(data).hexdigest(),
+          }
+          json.dump(m, open('updates/latest.json', 'w'), ensure_ascii=False, indent=2)
+          open('updates/latest.json', 'a').write('\n')
+          print(json.dumps(m['apk'], indent=2))
+          PY
+          git config user.name "naqaa-ci"
+          git config user.email "naqaa-ci@users.noreply.github.com"
+          if git diff --quiet updates/latest.json; then
+            echo "manifest already current"
+          else
+            git add updates/latest.json
+            git commit -m "نشر تحديث نقاء $VER (build $BUILD): APK وحجمه وبصمته في manifest"
+            git push origin HEAD:main
+          fi
+          curl -fsSL "https://raw.githubusercontent.com/sasahussein01/naqaa-app/main/updates/latest.json" | head -c 600; echo

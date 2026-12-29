@@ -1,0 +1,13 @@
+{
+  "version": "2.0.1-اختبار",
+  "build": 99,
+  "notesAr": [
+    "إصدار اختبار آلي للتحقق من دايلوج التحديث وتنزيل الدلتا والبصمة على المحاكي."
+  ],
+  "apk": {
+    "url": "https://raw.githubusercontent.com/sasahussein01/naqaa-app/main/updates/delta-test.bin",
+    "size": 262144,
+    "sha256": "d30eb241f95e7c37c033251a78eae1610ac9b02dc99625442158180d35818c1b"
+  },
+  "packs": []
+}

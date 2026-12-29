@@ -1,0 +1,41 @@
+{
+  "version": "2.0.0",
+  "build": 3,
+  "notesAr": [
+    "دقة فصل أعلى خصوصًا على المهرجانات: وصفة ثلاث طبقات تلقائية بنموذج موسيقى إضافي، وتسريب أقل في الاتجاهين.",
+    "فتح فوري: أي أغنية أو فيديو فصلته قبل كده يفتح الاستوديو على طول من أعمالك المحفوظة، دون إعادة معالجة.",
+    "فيديو: ارفع فيديو فيه أغنية وافصل صوته، وصدّر فيديو جديدًا بنفس الصورة بالموسيقى فقط أو الصوت فقط.",
+    "مكتبة أعمالك: بحث وإعادة تسمية وحذف وقصّ مقطع قبل الفصل، ومنزلقاتك وموضعك محفوظان لكل عمل.",
+    "تحديث ذكي داخل التطبيق: يظهر الجديد عند الفتح ويُنزَّل فقط ما تغيّر، والتطبيق نفسه صار أصغر بكثير والنماذج تُنزَّل مرة واحدة."
+  ],
+  "apk": null,
+  "packs": [
+    {
+      "id": "model-voc-ft",
+      "fileName": "voc_ft.onnx",
+      "version": 1,
+      "size": 66762795,
+      "sha256": "e411182ce2c53541fefdcc99a8f46f2fe03978eb22038b9497c1d9d95a00fad4",
+      "url": "https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR-MDX-NET-Voc_FT.onnx",
+      "required": true
+    },
+    {
+      "id": "model-mdx-9703",
+      "fileName": "mdx_9703.onnx",
+      "version": 1,
+      "size": 29704740,
+      "sha256": "1edd6f6891afd845cdc5b325d008075007ccffa6965861ae88411396d60fcc03",
+      "url": "https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR_MDXNET_1_9703.onnx",
+      "required": true
+    },
+    {
+      "id": "model-inst-hq4",
+      "fileName": "inst_hq4.onnx",
+      "version": 1,
+      "size": 59074342,
+      "sha256": "3c4b5b9b05090fdf238f38ba5046813982d50e2a652e9cb3324ea79720c3c9c8",
+      "url": "https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR-MDX-NET-Inst_HQ_4.onnx",
+      "required": false
+    }
+  ]
+}

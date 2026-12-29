@@ -89,8 +89,16 @@ object Mp3Export {
         return outFile.absolutePath
     }
 
-    /** WAV ‏PCM16 → AAC-LC داخل M4A عبر MediaCodec/MediaMuxer. */
-    fun exportWavToM4a(wavPath: String, outPath: String, bitrate: Int = 192_000): String {
+    /**
+     * WAV ‏PCM16 → AAC-LC داخل M4A عبر MediaCodec/MediaMuxer.
+     * onProgress/isCancelled اختيارية (لتصدير الفيديو): الإلغاء يرمي
+     * CancellationException ويترك للمستدعي حذف المخرجات الجزئية.
+     */
+    fun exportWavToM4a(
+        wavPath: String, outPath: String, bitrate: Int = 192_000,
+        onProgress: ((Double) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null
+    ): String {
         val reader = WavIo.Reader(wavPath)
         val outFile = File(outPath)
         outFile.parentFile?.mkdirs()
@@ -120,6 +128,9 @@ object Mp3Export {
             val raw = FloatArray(block * 8)
 
             while (!outputDone) {
+                if (isCancelled?.invoke() == true) {
+                    throw java.util.concurrent.CancellationException("أُلغي الترميز")
+                }
                 if (!inputDone) {
                     val inIndex = codec.dequeueInputBuffer(10_000)
                     if (inIndex >= 0) {
@@ -149,6 +160,11 @@ object Mp3Export {
                                 framesFed * 1_000_000L / reader.sampleRate, 0
                             )
                             framesFed += count
+                            if (reader.frames > 0) {
+                                onProgress?.invoke(
+                                    framesFed.toDouble() / reader.frames
+                                )
+                            }
                         }
                     }
                 }
