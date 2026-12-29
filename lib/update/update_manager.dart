@@ -812,8 +812,10 @@ class _DownloadDialogState extends State<_DownloadDialog> {
       if (mounted) Navigator.of(context).pop(false);
     } catch (e) {
       if (!mounted) return;
+      // رسالة قصيرة للمستخدم؛ التفاصيل التقنية في السجل فقط
+      debugPrint('NAQAA_UPDATE_ERROR $e');
       setState(() => _error =
-          'ما كملش التنزيل: $e\nنسختك الحالية شغالة زي ما هي، وتقدر تعيد المحاولة وهيكمل من حيث وقف.');
+          'ما كملش التنزيل. نسختك الحالية شغالة زي ما هي، وتقدر تعيد المحاولة وهيكمل من حيث وقف.');
     }
   }
 

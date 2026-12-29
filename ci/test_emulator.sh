@@ -208,6 +208,16 @@ if wait_text "تحديث جديد" 60; then
   if wait_log "NAQAA_UPDATE_DOWNLOADED" 120; then
     sleep 4
     shot 16-delta-downloaded-installer
+    # تسليم الـAPK لمثبّت أندرويد يجب ألا يرمي خطأ FileProvider
+    dump_ui
+    if grep -q "ما كملش" screenshots/ui-current.xml 2>/dev/null; then
+      echo "installer handoff failed (error dialog visible)"
+      FAIL=1
+    fi
+    if adb logcat -d -s flutter 2>/dev/null | grep -q "NAQAA_UPDATE_ERROR"; then
+      echo "installer handoff error in log"
+      FAIL=1
+    fi
   else
     shot 16-delta-failed
     FAIL=1
