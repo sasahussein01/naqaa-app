@@ -18,17 +18,17 @@ dismiss_dialog
 adb exec-out screencap -p > screenshots/01-home.png
 
 # زر العيّنة التجريبية (إحداثيات Pixel 6 ‏1080x2400)
-adb shell input tap 540 1310
+adb shell input tap 540 1220
 sleep 20
 dismiss_dialog
 adb exec-out screencap -p > screenshots/02-processing.png
 
 for i in $(seq 1 72); do
-  if adb logcat -d 2>/dev/null | grep -q "NAQAA_STUDIO_READY"; then
+  if adb logcat -d -s flutter 2>/dev/null | grep -q "NAQAA_STUDIO_READY"; then
     echo "studio ready after ~$((i*10+35))s"
     break
   fi
-  if adb logcat -d 2>/dev/null | grep -q "NAQAA_SEPARATE_ERROR"; then
+  if adb logcat -d -s flutter 2>/dev/null | grep -q "NAQAA_SEPARATE_ERROR"; then
     echo "separation error"
     break
   fi
