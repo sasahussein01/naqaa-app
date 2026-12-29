@@ -16,12 +16,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:sukoon_ui/sukoon_ui.dart'
-    show SukoonLoadingAnimation, SukoonSeedDot;
+// Material من sukoon_ui نفسها (لا flutter/material): دايلوجات التحديث
+// تحتاج MaterialLocalizations التي يوفرها SukoonApp من المكتبة،
+// واستيراد Material الأصلية كان يرمي Null check عند أول showDialog.
+import 'package:sukoon_ui/sukoon_ui.dart';
 
 /// رابط خادم التحديث الثابت (manifest على فرع main في مستودع التطبيق).
 const String kManifestUrl = String.fromEnvironment(

@@ -23,10 +23,20 @@ except Exception:
     sys.exit(1)
 needle, occ = sys.argv[1], int(sys.argv[2])
 hits = []
-for m in re.finditer(r'(?:text|content-desc)="([^"]*)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
-    if needle in m.group(1):
-        x = (int(m.group(2)) + int(m.group(4))) // 2
-        y = (int(m.group(3)) + int(m.group(5))) // 2
+# لكل عقدة على حدة: text="" يسبق content-desc في نفس العقدة،
+# والتعبير القديم كان يبتلع العقدة كلها فلا يرى الوصف أبدًا.
+for node in re.finditer(r'<node [^>]*/>', xml):
+    tag = node.group(0)
+    label = ''
+    for attr in ('content-desc', 'text'):
+        m = re.search(attr + r'="([^"]*)"', tag)
+        if m and m.group(1):
+            label = m.group(1)
+            break
+    b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+    if needle in label and b:
+        x = (int(b.group(1)) + int(b.group(3))) // 2
+        y = (int(b.group(2)) + int(b.group(4))) // 2
         hits.append((x, y))
 if len(hits) >= occ:
     print(hits[occ - 1][0], hits[occ - 1][1])
@@ -93,7 +103,7 @@ fi
 shot 02-home
 
 # 2) العيّنة: ورقة القصّ ثم فصل كامل (تنزيل نماذج مرة واحدة عند الحاجة)
-tap_text "جرّب بعيّنة جاهزة" || adb shell input tap 540 1220
+tap_text "جرّب بعيّنة جاهزة" || adb shell input tap 540 1514
 sleep 4
 shot 03-trim-sheet
 tap_text "افصل الأغنية كاملة" || FAIL=1
@@ -164,7 +174,7 @@ sleep 5
 shot 10-video-trim-sheet
 tap_text "افصل الفيديو كاملة" || FAIL=1
 # الاستوديو الثاني (النماذج محفوظة الآن: لا تنزيل)
-wait_log "NAQAA_STUDIO_READY" 900 2 || FAIL=1
+wait_log "NAQAA_STUDIO_READY" 600 2 || FAIL=1
 sleep 3
 dismiss_anr
 shot 11-video-studio
@@ -177,7 +187,7 @@ for i in 1 2 3 4 5 6; do
 done
 shot 12-video-export-section
 tap_text "حفظ MP4" || FAIL=1
-if wait_log "NAQAA_VIDEO_EXPORTED" 300; then
+if wait_log "NAQAA_VIDEO_EXPORTED" 180; then
   sleep 3
   shot 13-video-exported
 else
@@ -191,7 +201,7 @@ cat screenshots/downloads.txt
 adb shell input keyevent BACK
 sleep 3
 shot 14-home-before-manual-check
-tap_text "فحص التحديثات" || adb shell input tap 170 150
+tap_text "فحص التحديثات" || adb shell input tap 240 240
 if wait_text "تحديث جديد" 60; then
   shot 15-manual-update-dialog
   tap_text "حدّث الآن" || FAIL=1
