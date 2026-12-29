@@ -7,8 +7,8 @@
 | الشيء | الرابط |
 |---|---|
 | ملف التحديث (manifest) الذي يفحصه التطبيق عند كل فتح | `https://raw.githubusercontent.com/sasahussein01/naqaa-app/main/updates/latest.json` |
-| حزمة نموذج Voc_FT (66,762,795 بايت) | `https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR-MDX-NET-Voc_FT.onnx` |
-| حزمة نموذج MDX 9703 (29,704,740 بايت) | `https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR_MDXNET_1_9703.onnx` |
+| حزمة نموذج Voc_FT (66,762,490 بايت) | `https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR-MDX-NET-Voc_FT.onnx` |
+| حزمة نموذج MDX 9703 (29,704,436 بايت) | `https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR_MDXNET_1_9703.onnx` |
 | حزمة نموذج Inst_HQ_4 الاختيارية (59,074,342 بايت) | `https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR-MDX-NET-Inst_HQ_4.onnx` |
 | APK كل إصدار | `https://github.com/sasahussein01/naqaa-app/releases/download/v<version>/naqaa-<version>-arm64.apk` |
 

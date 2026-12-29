@@ -16,6 +16,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
@@ -176,9 +177,9 @@ const List<PackSpec> kBundledPacks = [
     id: 'model-voc-ft',
     fileName: 'voc_ft.onnx',
     version: 1,
-    size: 66762795,
+    size: 66762490,
     sha256:
-        'e411182ce2c53541fefdcc99a8f46f2fe03978eb22038b9497c1d9d95a00fad4',
+        '534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111',
     url:
         'https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR-MDX-NET-Voc_FT.onnx',
   ),
@@ -186,9 +187,9 @@ const List<PackSpec> kBundledPacks = [
     id: 'model-mdx-9703',
     fileName: 'mdx_9703.onnx',
     version: 1,
-    size: 29704740,
+    size: 29704436,
     sha256:
-        '1edd6f6891afd845cdc5b325d008075007ccffa6965861ae88411396d60fcc03',
+        '229ad3bb96a037e89d8ed86732d6d3675856e6a07c3e3f02896eac01ec7ee4be',
     url:
         'https://github.com/sasahussein01/naqaa-app/releases/download/models-v1/UVR_MDXNET_1_9703.onnx',
   ),
