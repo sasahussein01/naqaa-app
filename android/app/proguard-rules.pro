@@ -1,0 +1,4 @@
+-keep class ai.onnxruntime.** { *; }
+-keep class de.sciss.jump3r.** { *; }
+-dontwarn ai.onnxruntime.**
+-dontwarn de.sciss.jump3r.**

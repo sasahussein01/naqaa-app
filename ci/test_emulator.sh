@@ -32,6 +32,10 @@ for i in $(seq 1 72); do
     echo "separation error"
     break
   fi
+  if ! adb shell pidof com.naqaa.naqaa >/dev/null 2>&1; then
+    echo "app process gone (crash?)"
+    break
+  fi
   sleep 10
   dismiss_dialog
 done
